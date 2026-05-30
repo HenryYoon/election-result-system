@@ -58,11 +58,6 @@ def _csv_path(folder: Path, hour: int) -> Path:
     return folder / SUFFIX_BY_HOUR[hour] / "csv" / "전체지역.csv"
 
 
-def _is_complete(folder: Path) -> bool:
-    """12개 누계 시간대 전체지역.csv를 모두 갖춘 폴더만 채택."""
-    return all(_csv_path(folder, h).exists() for h in HOURS)
-
-
 def _scrape_time_label(folder_name: str) -> str:
     """폴더명 2026_05_30_07_47 → 'MM-DD HH:MM' 컬럼 머리글."""
     return datetime.strptime(folder_name, "%Y_%m_%d_%H_%M").strftime("%m-%d %H:%M")
@@ -79,12 +74,18 @@ def _to_int(value) -> int | None:
         return None
 
 
-def _complete_folders(date_code: str) -> list[Path]:
+def _all_folders(date_code: str) -> list[Path]:
+    """d{n} 아래 모든 스크래핑 폴더(시각순)."""
     base = settings.data_dir / f"d{date_code}"
     if not base.exists():
         return []
-    folders = sorted(p for p in base.iterdir() if p.is_dir())
-    return [f for f in folders if _is_complete(f)]
+    return sorted(p for p in base.iterdir() if p.is_dir())
+
+
+def _folders_with_hour(date_code: str, hour: int) -> list[Path]:
+    """해당 시간대 전체지역.csv가 존재하는 폴더만(시각순).
+    완전 폴더(12시간대 전부) 제약 없음 → 시트마다 컬럼 수가 다를 수 있다."""
+    return [f for f in _all_folders(date_code) if _csv_path(f, hour).exists()]
 
 
 def _read_value_map(folder: Path, hour: int, kind: str) -> dict[tuple, int | None]:
@@ -150,13 +151,10 @@ def _write_flag_formulas(ws, last_time_col: int) -> None:
 
 
 def _ensure_workbook(path: Path, date_code: str, kind: str):
-    """통합 파일이 없으면 1일차 포맷으로 신규 생성(키4열 + 빈 시각 + 조작여부 헤더)."""
+    """통합 파일이 없으면 포맷대로 신규 생성(키4열 + 조작여부 헤더, 시각은 append에서).
+    시트별 키 행은 그 시간대 데이터가 있는 첫 폴더 CSV에서 추출(시트마다 다를 수 있음)."""
     if path.exists():
         return load_workbook(path)
-
-    folders = _complete_folders(date_code)
-    if not folders:
-        raise SystemExit(f"d{date_code} 완전 폴더가 없어 신규 통합 파일 생성 불가: {path}")
 
     wb = Workbook()
     wb.remove(wb.active)
@@ -164,21 +162,22 @@ def _ensure_workbook(path: Path, date_code: str, kind: str):
         ws = wb.create_sheet(title=f"{hour}시")
         for i, h in enumerate(KEY_OUT, start=1):
             ws.cell(1, i).value = h
-        ws.cell(1, FIRST_TIME_COL).value = FLAG_HEADER  # 일단 조작여부만 (시각은 append에서)
-        # 키 행 채우기: 해당 시간대 첫 완전 폴더 CSV 기준
-        vmap = _read_value_map(folders[0], hour, kind)
-        for r, key in enumerate(sorted(vmap.keys()), start=2):
-            for ci, val in enumerate(key, start=1):
-                ws.cell(r, ci).value = val
+        ws.cell(1, FIRST_TIME_COL).value = FLAG_HEADER
+        hour_folders = _folders_with_hour(date_code, hour)
+        if hour_folders:  # 키 행 채우기 (해당 시간대 첫 폴더 기준)
+            vmap = _read_value_map(hour_folders[0], hour, kind)
+            for r, key in enumerate(sorted(vmap.keys()), start=2):
+                for ci, val in enumerate(key, start=1):
+                    ws.cell(r, ci).value = val
     return wb
 
 
 def append_cycle(date_code: str, kind: str) -> int:
-    """새 완전 폴더의 시각을 통합 파일 12개 시트에 append. 추가한 시각 컬럼 수 반환."""
+    """각 시트(시간대)마다, 그 시간대 CSV가 있는 폴더의 시각을 컬럼으로 append.
+    완전 폴더 제약 없음 → 시트마다 컬럼 수가 다를 수 있다. 추가한 시각 컬럼 총수 반환."""
     path = workbook_path(date_code, kind)
-    folders = _complete_folders(date_code)
-    if not folders:
-        print(f"[d{date_code} {kind}] 완전 폴더 없음 → 스킵")
+    if not _all_folders(date_code):
+        print(f"[d{date_code} {kind}] 데이터 폴더 없음 → 스킵")
         return 0
 
     wb = _ensure_workbook(path, date_code, kind)
@@ -187,7 +186,11 @@ def append_cycle(date_code: str, kind: str) -> int:
     for hour in HOURS:
         ws = wb[f"{hour}시"]
         existing = _existing_time_labels(ws)
-        new_folders = [f for f in folders if _scrape_time_label(f.name) not in existing]
+        # 이 시간대 데이터가 있는 폴더 중 아직 헤더에 없는 시각만
+        new_folders = [
+            f for f in _folders_with_hour(date_code, hour)
+            if _scrape_time_label(f.name) not in existing
+        ]
         if not new_folders:
             continue
 
@@ -198,9 +201,12 @@ def append_cycle(date_code: str, kind: str) -> int:
 
         col = insert_at
         for folder in new_folders:
+            vmap = _read_value_map(folder, hour, kind)
+            # 미발표 시점 placeholder(전국 합계 0) 컬럼은 제외 → 조작여부 오탐 방지
+            if sum(v for v in vmap.values() if v) == 0:
+                continue
             label = _scrape_time_label(folder.name)
             ws.cell(1, col).value = label
-            vmap = _read_value_map(folder, hour, kind)
             for key, val in vmap.items():
                 r = key_to_row.get(key)
                 if r is None:  # 통합 파일에 없던 신규 투표소 → 맨 아래 추가
@@ -217,7 +223,7 @@ def append_cycle(date_code: str, kind: str) -> int:
 
     if added_total:
         wb.save(path)
-        print(f"[d{date_code} {kind}] 시각 컬럼 {added_total // len(HOURS)}개/시트 추가 → {path.name}")
+        print(f"[d{date_code} {kind}] 시각 컬럼 {added_total}개 추가(시트 합계) → {path.name}")
     else:
         print(f"[d{date_code} {kind}] 추가할 새 시각 없음 (변경 없음)")
     return added_total

@@ -59,6 +59,38 @@ services:
         max-file: "5"
 
   # =========================================
+  # 2일차 감시 (선거 종료 후)
+  # 투표 마감(18시) 후 매 10분마다 07~18 전 시간대 재수집 → 사후조작 감시
+  # 출력: data/d2/... (d2와 동일 폴더, 시각 폴더명으로 구분)
+  # 로그: logs/crawler_d2_watch.log
+  # =========================================
+  crawler_d2_watch:
+    image: election-crawler
+    container_name: election_crawler_d2_watch
+    init: true
+    depends_on:
+      - crawler_d1
+      - crawler_d2
+    command: ["python", "-m", "crawler.crawler_d2_watch"]
+    environment:
+      DATE_CODE: "2"
+      COLLECT_FULL_DAY: "1"         # 10분마다 07~18 전수 수집 (d1과 동일)
+      CRAWLER_THREADS: "2"
+      BACKUP_DRIVE_FOLDER_ID: ""    # 감시 목적이므로 백업 제외
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./nec_urls.csv:/app/nec_urls.csv:ro
+    env_file:
+      - .env
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # =========================================
   # 통합 엑셀 동기화 (조작 감시)
   # d1·d2 새 완전 폴더 시각을 사전투표_{n}일차_통합_{관내|관외}.xlsx에 append
   # 10분 주기. '조작 여부' 수식으로 시각간 값 변동 탐지.
