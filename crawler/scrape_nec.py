@@ -12,7 +12,7 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +28,11 @@ from shared.notify import make_notifier
 # ==========================================
 # 시간 계산
 # ==========================================
+
+# 정시 정렬 시 버퍼: 부동소수점/슬립 granularity로 정시 '직전'에 깨어나면
+# now.hour가 아직 이전 시간이라 새 시간대를 놓친다(예: 08:59:59 → codes에 09 누락).
+# 정시를 확실히 넘긴 뒤 깨어나도록 몇 초 더한다.
+_HOUR_ALIGN_BUFFER_SEC = 5
 
 class TestClock:
     """TEST_MODE에서 경과 10분 = 1시간으로 매핑하는 시뮬레이션 시계."""
@@ -54,6 +59,40 @@ def time_suffix(time_codes: list[str]) -> str:
     if len(time_codes) == 1:
         return f"{time_codes[0]}시"
     return f"{time_codes[0]}~{time_codes[-1]}시"
+
+
+def _sum_votes(rows: list[list], headers: list[str]) -> int:
+    """전체지역 행들의 '사전투표자수' 합. 미발표(값 전부 0)와 발표를 구분하는 신호.
+    헤더에 해당 컬럼이 없으면 0 반환(보수적으로 미발표 처리)."""
+    try:
+        idx = headers.index("사전투표자수")
+    except ValueError:
+        return 0
+    total = 0
+    for r in rows:
+        if idx >= len(r):
+            continue
+        s = str(r[idx]).replace(",", "").strip()
+        if s and s not in ("nan", "None"):
+            try:
+                total += int(float(s))
+            except ValueError:
+                pass
+    return total
+
+
+def _seconds_to_next_hour(now: datetime) -> int:
+    """다음 정시(+버퍼)까지 남은 초. 정시를 확실히 넘긴 뒤 깨어나도록 올림+버퍼."""
+    nxt = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    return max(1, int((nxt - now).total_seconds()) + _HOUR_ALIGN_BUFFER_SEC)
+
+
+def _seconds_until_hour(now: datetime, hour: int) -> int:
+    """오늘 또는 다음날 지정 정시(+버퍼)까지 남은 초. 이미 지났으면 다음날."""
+    target = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return max(1, int((target - now).total_seconds()) + _HOUR_ALIGN_BUFFER_SEC)
 
 
 # ==========================================
@@ -145,6 +184,7 @@ class CrawlerDaemon(Daemon):
         self.backup = make_backup()
         self.slack = make_notifier(prefix=f"[{self.name}] ")
         self._last_suffix: str | None = None  # 직전 사이클 최신 시간대 (새 시간대 판별용)
+        self._new_hour_published = False  # 직전 tick에서 최신 시간대가 발표됐는지 (d2 정시 재시도 판별용)
         if self.slack.enabled:
             self.logger.info("슬랙 알림 활성")
         if settings.test_mode:
@@ -169,9 +209,31 @@ class CrawlerDaemon(Daemon):
             end = now.hour
         return time_codes_until(end)
 
+    def _next_interval(self) -> int:
+        """다음 tick까지 sleep할 초.
+
+        - 기본/d1/TEST_MODE: 고정 10분 간격 (기존 동작 그대로).
+        - d2(HOURLY_RETRY): 매 정시 정렬. 단 정시에 새 시간대가 미발표면 :50분까지
+          1분 간격으로 재시도하고, :50 이후에도 미발표면 포기하고 다음 정시로 복귀.
+        """
+        if not settings.hourly_retry or self.test_clock or settings.collect_full_day:
+            return self.interval_sec
+
+        now = datetime.now()
+        if now.hour < 7:
+            return _seconds_until_hour(now, 7)  # 07시 발표 전 → 07시까지 대기
+        if now.hour > 18 or (now.hour == 18 and self._new_hour_published):
+            # 18시까지가 마지막 시간대. 18시 발표 완료 또는 18시 지남(더 기다릴 새 시간대 없음)
+            # → 다음날 07시까지 대기 (18시 미발표라도 19시엔 재시도 무의미하므로 중단)
+            return _seconds_until_hour(now, 7)
+        if not self._new_hour_published and now.minute < 50:
+            return 60  # 최신 시간대 미발표 → 1분 재시도 (:50분까지)
+        return _seconds_to_next_hour(now)  # 발표 완료 또는 :50 이후 포기 → 다음 정시 정렬
+
     def tick(self) -> None:
         if not settings.url_csv.exists():
             self.logger.error(f"URL CSV 없음: {settings.url_csv}")
+            self._new_hour_published = False
             return
 
         targets = pd.read_csv(settings.url_csv)
@@ -179,6 +241,7 @@ class CrawlerDaemon(Daemon):
         codes = self._current_time_codes(now)
         if not codes:
             self.logger.info("수집할 시간대가 없습니다 (07시 이전).")
+            self._new_hour_published = False
             return
 
         folder_name = now.strftime("%Y_%m_%d_%H_%M")
@@ -195,6 +258,7 @@ class CrawlerDaemon(Daemon):
 
         errors: list[str] = []  # 이 사이클의 지역 단위 오류 수집 → 알림 요약에 포함
         latest_rows = 0  # 최신 시간대(가장 먼저 처리) 행수
+        latest_votes = 0  # 최신 시간대의 사전투표자수 합 (미발표면 행은 있어도 합이 0)
 
         # 시간대를 '최신순'으로 처리 → 최신 시각이 가장 먼저 완성/기록됨 (시의성)
         # 과거 시각은 그 뒤로 이어서 재수집 (사후조작 검증용 전수 수집 유지)
@@ -230,13 +294,19 @@ class CrawlerDaemon(Daemon):
                         self.logger.info(f"✓ {suffix} 완성 ({len(rows)}행) → {out_dir/'전체지역.csv'}")
                         if tc == codes[-1]:  # 최신 시간대
                             latest_rows = len(rows)
+                            latest_votes = _sum_votes(rows, headers)
         finally:
             _close_all_clients()
+
+        # 최신 시간대(codes[-1])가 '실제로 발표'됐는지 → d2 정시 재시도 판별 신호.
+        # 선관위 미발표 시 행은 256지역 모두 와도 값이 전부 0 → 행수가 아닌 투표자수 합으로 판정.
+        self._new_hour_published = latest_votes > 0
 
         self.logger.info("=" * 60 + f" 크롤링 완료: {folder_name}")
         self._notify_cycle(suffix_of[codes[-1]], folder_name, latest_rows, errors)
 
-        if self.backup:
+        # 신규 데이터가 있을 때만 백업 (d2 1분 재시도 중 빈 사이클은 업로드 생략)
+        if self.backup and latest_rows:
             try:
                 n = self.backup.sync(settings.data_dir)
                 self.logger.info(f"드라이브 백업: {n}개 파일 업로드")
