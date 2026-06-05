@@ -44,6 +44,7 @@ class Settings:
     crawler_threads: int
     crawler_engine: str  # "requests"(기본, 크롬 불필요) | "selenium"
     collect_full_day: bool  # 1이면 현재 시각 무시하고 07~18 전수 수집 (확정일 사후조작 감시용)
+    hourly_retry: bool  # 1이면 정시(매시 00분)에 동작 + 새 시간대 미발표 시 1분 간격 재시도(:50까지)
 
     # 구글 드라이브 (검수용 이미지 소스)
     google_service_account_json: str
@@ -76,6 +77,7 @@ class Settings:
             crawler_threads=_int("CRAWLER_THREADS", 4),
             crawler_engine=_env("CRAWLER_ENGINE", "requests"),
             collect_full_day=_bool("COLLECT_FULL_DAY", False),
+            hourly_retry=_bool("HOURLY_RETRY", False),
             google_service_account_json=_env("GOOGLE_SERVICE_ACCOUNT_JSON"),
             drive_folder_id=_env("DRIVE_FOLDER_ID"),
             drive_poll_interval=_int("DRIVE_POLL_INTERVAL", 60),

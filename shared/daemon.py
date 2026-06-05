@@ -55,12 +55,17 @@ class Daemon(ABC):
     def on_fatal(self, exc: Exception) -> None:
         """tick()이 통째로 실패했을 때 호출되는 후처리 훅 (알림 등). 기본 무동작."""
 
+    def _next_interval(self) -> int:
+        """다음 tick()까지 sleep할 초. 기본은 고정 간격.
+        가변 스케줄(정시 정렬 등)이 필요한 구현체는 직전 tick() 결과를 보고 오버라이드."""
+        return self.interval_sec
+
     def run(self) -> None:
         self.logger.info(f"🚀 {self.name} 시작 | 간격={self.interval_sec}s")
         if self.run_on_start:
             self._safe_tick()
         while not self._stopped:
-            self._sleep(self.interval_sec)
+            self._sleep(self._next_interval())
             if self._stopped:
                 break
             self._safe_tick()

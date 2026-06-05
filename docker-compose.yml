@@ -1,7 +1,8 @@
 services:
   # =========================================
   # 1일차 감시 (DATE_CODE=1)
-  # 확정 발표된 07~18시를 매 사이클 전수 재수집 → 과거 숫자 사후조작 탐지
+  # 확정 발표된 07~18시를 매 10분 전수 재수집 → 과거 숫자 사후조작 탐지
+  # 로컬 저장 + 슬랙 알림만 (드라이브 백업 없음)
   # 출력: data/d1/...  로그: logs/crawler_d1.log
   # =========================================
   crawler_d1:
@@ -15,6 +16,7 @@ services:
       DATE_CODE: "1"
       COLLECT_FULL_DAY: "1"
       CRAWLER_THREADS: "2"
+      BACKUP_DRIVE_FOLDER_ID: ""   # d1은 드라이브 백업 제외 (저장 + 슬랙 알림만)
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
@@ -30,7 +32,7 @@ services:
 
   # =========================================
   # 2일차 신규 수집 (DATE_CODE=2)
-  # 발표 완료된 직전 시간대까지 수집
+  # 매 정시에 수집. 새 시간대 미발표면 :50분까지 1분 간격 재시도 후 다음 정시로 복귀
   # 출력: data/d2/...  로그: logs/crawler_d2.log
   # =========================================
   crawler_d2:
@@ -42,10 +44,103 @@ services:
     environment:
       DATE_CODE: "2"
       CRAWLER_THREADS: "4"
+      HOURLY_RETRY: "1"            # 정시 수집 + 미발표 시 1분 재시도(:50까지)
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
       - ./nec_urls.csv:/app/nec_urls.csv:ro
+    env_file:
+      - .env
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # =========================================
+  # 2일차 감시 (선거 종료 후)
+  # 투표 마감(18시) 후 매 10분마다 07~18 전 시간대 재수집 → 사후조작 감시
+  # 출력: data/d2/... (d2와 동일 폴더, 시각 폴더명으로 구분)
+  # 로그: logs/crawler_d2_watch.log
+  # =========================================
+  crawler_d2_watch:
+    image: election-crawler
+    container_name: election_crawler_d2_watch
+    init: true
+    depends_on:
+      - crawler_d1
+      - crawler_d2
+    command: ["python", "-m", "crawler.crawler_d2_watch"]
+    environment:
+      DATE_CODE: "2"
+      COLLECT_FULL_DAY: "1"         # 10분마다 07~18 전수 수집 (d1과 동일)
+      CRAWLER_THREADS: "2"
+      BACKUP_DRIVE_FOLDER_ID: ""    # 감시 목적이므로 백업 제외
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./nec_urls.csv:/app/nec_urls.csv:ro
+    env_file:
+      - .env
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # =========================================
+  # 통합 엑셀 동기화 (조작 감시)
+  # d1·d2 새 완전 폴더 시각을 사전투표_{n}일차_통합_{관내|관외}.xlsx에 append
+  # 10분 주기. '조작 여부' 수식으로 시각간 값 변동 탐지.
+  # =========================================
+  excel_sync:
+    image: election-crawler
+    container_name: election_excel_sync
+    init: true
+    depends_on:
+      - crawler_d1
+      - crawler_d2
+    command: ["python", "-m", "crawler.excel_sync"]
+    environment:
+      WORKBOOK_DIR: "/app/workbooks"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./:/app/workbooks      # 통합 xlsx는 루트 유지 → 루트를 마운트
+    env_file:
+      - .env
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # =========================================
+  # 선거일(2026-06-03) 투표상황 수집 — 구시군 단위 (VCVP01)
+  # 데몬이 07시 전엔 대기, 07~18시 10분 간격으로 17개 시도 순회 스냅샷.
+  # 취합 순서는 투표소_전국_20260603.xlsx 의 (시도,구시군) 등장 순서.
+  # 출력: data/electionday/<시각>.csv + 투표상황_취합_20260603.xlsx
+  # 로그: logs/electionday.log
+  # =========================================
+  electionday:
+    image: election-crawler
+    container_name: election_electionday
+    init: true
+    command: ["python", "-m", "electionday.scrape_electionday"]
+    environment:
+      ELECTIONDAY_START_HOUR: "7"
+      ELECTIONDAY_END_HOUR: "18"
+      ELECTIONDAY_INTERVAL_MIN: "10"
+      CRAWLER_THREADS: "8"          # 시도 17개 → 병렬 8이면 한 사이클 수 초
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      # 코드·순서파일을 런타임 주입 → 이미지 리빌드 없이도 최신 반영
+      - ./electionday:/app/electionday:ro
+      - ./투표소_전국_20260603.xlsx:/app/투표소_전국_20260603.xlsx:ro
     env_file:
       - .env
     restart: unless-stopped
