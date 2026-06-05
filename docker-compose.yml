@@ -118,4 +118,36 @@ services:
         max-size: "50m"
         max-file: "5"
 
+  # =========================================
+  # 선거일(2026-06-03) 투표상황 수집 — 구시군 단위 (VCVP01)
+  # 데몬이 07시 전엔 대기, 07~18시 10분 간격으로 17개 시도 순회 스냅샷.
+  # 취합 순서는 투표소_전국_20260603.xlsx 의 (시도,구시군) 등장 순서.
+  # 출력: data/electionday/<시각>.csv + 투표상황_취합_20260603.xlsx
+  # 로그: logs/electionday.log
+  # =========================================
+  electionday:
+    image: election-crawler
+    container_name: election_electionday
+    init: true
+    command: ["python", "-m", "electionday.scrape_electionday"]
+    environment:
+      ELECTIONDAY_START_HOUR: "7"
+      ELECTIONDAY_END_HOUR: "18"
+      ELECTIONDAY_INTERVAL_MIN: "10"
+      CRAWLER_THREADS: "8"          # 시도 17개 → 병렬 8이면 한 사이클 수 초
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      # 코드·순서파일을 런타임 주입 → 이미지 리빌드 없이도 최신 반영
+      - ./electionday:/app/electionday:ro
+      - ./투표소_전국_20260603.xlsx:/app/투표소_전국_20260603.xlsx:ro
+    env_file:
+      - .env
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
 volumes: {}

@@ -19,6 +19,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY shared/ /app/shared/
 COPY crawler/ /app/crawler/
+COPY electionday/ /app/electionday/
 COPY nec_urls.csv /app/nec_urls.csv
 
 CMD ["python", "crawler/scrape_nec.py"]
