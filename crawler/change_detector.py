@@ -17,7 +17,7 @@ from typing import Optional
 
 import pandas as pd
 
-from crawler.nec_client import SeleniumNECClient
+from crawler.nec_client import NotPublishedError, SeleniumNECClient
 from crawler.scrape_nec import TestClock, time_codes_until
 from shared.config import settings
 from shared.daemon import Daemon
@@ -65,10 +65,13 @@ def collect_region_snapshot(region: pd.Series, time_codes: list[str]) -> list[di
     records: list[dict] = []
     with SeleniumNECClient() as client:
         for tc in reversed(time_codes):
-            result = client.fetch(
-                city_code, town_code, settings.date_code, tc,
-                city_name, town_name, max_attempts=3,
-            )
+            try:
+                result = client.fetch(
+                    city_code, town_code, settings.date_code, tc,
+                    city_name, town_name, max_attempts=3,
+                )
+            except NotPublishedError:
+                continue  # 미발표 → 한 시간대 이전으로
             if result is None:
                 continue
             for row in result.rows:

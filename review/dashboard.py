@@ -11,7 +11,6 @@ review/dashboard.py
   DATE_CODE              수집 일차 (1 or 2)
 """
 
-import os
 import sys
 from pathlib import Path
 from datetime import datetime

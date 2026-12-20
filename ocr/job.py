@@ -6,7 +6,7 @@ OCR 작업 도메인 객체 — pending/done/error 상태와 JSON 직렬화를 �
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Optional
 

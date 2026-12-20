@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: lint + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"   # 크롤러 Docker 이미지와 동일
+          cache: pip
+          cache-dependency-path: docker/crawler/requirements.txt
+      - name: Install
+        run: pip install -r docker/crawler/requirements.txt pytest==9.2.0 ruff==0.17.8
+      - name: Lint (ruff)
+        run: ruff check .
+      - name: Test (pytest)
+        run: pytest -q
+
+  docker:
+    name: crawler image build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build crawler image
+        run: docker build -f docker/crawler/Dockerfile -t election-crawler:ci .
+      - name: Smoke test (import)
+        run: docker run --rm election-crawler:ci python -c "import crawler.scrape_nec, crawler.nec_client"

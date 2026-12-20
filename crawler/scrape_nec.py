@@ -18,7 +18,13 @@ from typing import Optional
 
 import pandas as pd
 
-from crawler.nec_client import FetchResult, make_client
+from crawler.nec_client import (
+    BlockGuard,
+    CycleAbortedError,
+    FetchResult,
+    NotPublishedError,
+    make_client,
+)
 from shared.config import settings
 from shared.daemon import Daemon
 from shared.drive_backup import make_backup
@@ -68,10 +74,10 @@ _clients_lock = threading.Lock()
 _all_clients: list = []
 
 
-def _client():
+def _client(guard: BlockGuard | None = None):
     c = getattr(_thread_local, "client", None)
     if c is None:
-        c = make_client()
+        c = make_client(guard=guard)
         _thread_local.client = c
         with _clients_lock:
             _all_clients.append(c)
@@ -86,6 +92,9 @@ def _close_all_clients() -> None:
             except Exception:
                 pass
         _all_clients.clear()
+    # 풀 스레드는 executor 종료와 함께 사라지지만, 호출 스레드(메인: 발표 확인 요청)의
+    # thread-local 캐시는 남는다 → 닫힌 클라이언트를 다음 사이클에 재사용하지 않도록 제거
+    _thread_local.__dict__.pop("client", None)
 
 
 def save_region_files(
@@ -115,18 +124,29 @@ def crawl_region_tc(
     tc: str,
     suffix: str,
     save_folder: Path,
+    guard: BlockGuard | None = None,
 ) -> FetchResult | None:
-    """단일 지역 × 단일 timeCode 수집 (스레드별 크롬 재사용). 개별 CSV/HTML 저장."""
+    """단일 지역 × 단일 timeCode 수집 (스레드별 클라이언트 재사용). 개별 CSV/HTML 저장.
+
+    미발표면 NotPublishedError, 사이클 중단이면 CycleAbortedError 전파.
+    """
     city_code = str(region["cityCode"]).strip()
     town_code = str(region["townCode"]).strip()
     city_name = str(region.get("cityName", city_code)).strip()
     town_name = str(region.get("townName", town_code)).strip()
 
-    result = _client().fetch(city_code, town_code, settings.date_code, tc, city_name, town_name)
+    try:
+        result = _client(guard).fetch(city_code, town_code, settings.date_code, tc, city_name, town_name)
+    finally:
+        # 차단 방지용 요청 간격 (미발표/실패여도 유지)
+        time.sleep(random.uniform(0.3, 0.8))
     if result is not None:
         save_region_files(save_folder, city_name, town_name, suffix, result)
-    time.sleep(random.uniform(0.3, 0.8))
     return result
+
+
+def _region_label(region) -> str:
+    return f"{region.get('cityName', '?')} {region.get('townName', '?')}"
 
 
 # ==========================================
@@ -145,6 +165,8 @@ class CrawlerDaemon(Daemon):
         self.backup = make_backup()
         self.slack = make_notifier(prefix=f"[{self.name}] ")
         self._last_suffix: str | None = None  # 직전 사이클 최신 시간대 (새 시간대 판별용)
+        # 전 스레드 공유 차단 감지기: 발동 시 전체 일시정지 + 슬랙 알림
+        self.guard = BlockGuard(logger=self.logger, on_trip=self.slack.send)
         if self.slack.enabled:
             self.logger.info("슬랙 알림 활성")
         if settings.test_mode:
@@ -190,23 +212,49 @@ class CrawlerDaemon(Daemon):
         )
 
         regions = [row for _, row in targets.iterrows()]
-        # 시간대별 폴더명(누적 suffix) 사전 계산: tc -> "06~NN시"
+        # 시간대별 폴더명(누적 suffix) 사전 계산: tc -> "07~NN시"
         suffix_of = {tc: time_suffix(codes[: i + 1]) for i, tc in enumerate(codes)}
 
         errors: list[str] = []  # 이 사이클의 지역 단위 오류 수집 → 알림 요약에 포함
         latest_rows = 0  # 최신 시간대(가장 먼저 처리) 행수
+        self.guard.start_cycle()
 
-        # 시간대를 '최신순'으로 처리 → 최신 시각이 가장 먼저 완성/기록됨 (시의성)
-        # 과거 시각은 그 뒤로 이어서 재수집 (사후조작 검증용 전수 수집 유지)
         try:
+            # 최신 시간대 발표 여부를 대표 지역 1곳으로 먼저 확인
+            # → 미발표면 나머지 지역 요청을 보내지 않음 (헛요청 = 차단 리스크)
+            probe = self._probe_latest(regions[0], codes[-1], suffix_of[codes[-1]], save_folder)
+            if probe == "unpublished" and settings.collect_full_day:
+                # 확정일 감시: 미발표일 수 없는 시간대 → 데이터 소실 의심. 건너뛰지 않고 전수 확인
+                self._handle_unpublished(codes[-1], codes, [_region_label(regions[0])], errors)
+                probe = "missing"  # 대표 지역은 확인 끝 → 아래 전수 확인에서 제외
+            elif probe == "unpublished":
+                self.logger.info(f"tc={codes[-1]} 아직 미발표 → 이번 사이클에서 제외")
+                codes = codes[:-1]
+                if not codes:
+                    self.logger.info("수집할 발표 시간대가 없습니다.")
+                    return
+            elif probe == "aborted":
+                return
+
+            # 시간대를 '최신순'으로 처리 → 최신 시각이 가장 먼저 완성/기록됨 (시의성)
+            # 과거 시각은 그 뒤로 이어서 재수집 (사후조작 검증용 전수 수집 유지)
             with ThreadPoolExecutor(max_workers=settings.crawler_threads) as ex:
                 for tc in reversed(codes):
                     suffix = suffix_of[tc]
                     rows: list[list] = []
                     headers: list[str] | None = None
+                    todo = regions
+                    if isinstance(probe, FetchResult) and tc == codes[-1]:
+                        rows.extend(probe.rows)
+                        headers = probe.headers
+                        todo = regions[1:]  # 대표 지역은 이미 수집함
+                    elif probe == "missing" and tc == codes[-1]:
+                        todo = regions[1:]
+                    unpublished: list[str] = []
+                    aborted = 0
                     futures = {
-                        ex.submit(crawl_region_tc, r, tc, suffix, save_folder): r
-                        for r in regions
+                        ex.submit(crawl_region_tc, r, tc, suffix, save_folder, self.guard): r
+                        for r in todo
                     }
                     for fut in as_completed(futures):
                         region = futures[fut]
@@ -216,10 +264,17 @@ class CrawlerDaemon(Daemon):
                                 rows.extend(res.rows)
                                 if headers is None:
                                     headers = res.headers
+                        except NotPublishedError:
+                            unpublished.append(_region_label(region))
+                        except CycleAbortedError:
+                            aborted += 1
                         except Exception as e:
-                            city = region.get("cityName", "?"); town = region.get("townName", "?")
-                            self.logger.error(f"[{city} {town}] tc={tc} 오류: {e}")
-                            errors.append(f"{city} {town} tc={tc}: {e}")
+                            self.logger.error(f"[{_region_label(region)}] tc={tc} 오류: {e}")
+                            errors.append(f"{_region_label(region)} tc={tc}: {e}")
+                    if unpublished:
+                        self._handle_unpublished(tc, codes, unpublished, errors)
+                    if aborted:
+                        errors.append(f"tc={tc}: 차단 의심으로 {aborted}개 지역 미수집 (사이클 중단)")
                     # 이 시각 전체지역 CSV 즉시 기록
                     if headers and rows:
                         out_dir = save_folder / suffix / "csv"
@@ -230,6 +285,9 @@ class CrawlerDaemon(Daemon):
                         self.logger.info(f"✓ {suffix} 완성 ({len(rows)}행) → {out_dir/'전체지역.csv'}")
                         if tc == codes[-1]:  # 최신 시간대
                             latest_rows = len(rows)
+                    if self.guard.aborted:
+                        self.logger.error("차단 감지 반복 → 남은 시간대 수집 중단")
+                        break
         finally:
             _close_all_clients()
 
@@ -242,6 +300,33 @@ class CrawlerDaemon(Daemon):
                 self.logger.info(f"드라이브 백업: {n}개 파일 업로드")
             except Exception as e:
                 self.logger.error(f"드라이브 백업 실패: {e}", exc_info=True)
+
+    def _probe_latest(self, region, tc: str, suffix: str, save_folder: Path):
+        """대표 지역으로 최신 시간대 발표 여부 확인.
+
+        반환: FetchResult(발표됨, 결과 재사용) | "unpublished" | "aborted" | None(판단 불가 → 그냥 진행)
+        """
+        try:
+            return crawl_region_tc(region, tc, suffix, save_folder, self.guard)
+        except NotPublishedError:
+            return "unpublished"
+        except CycleAbortedError:
+            self.logger.error("차단 감지 반복 → 사이클 중단")
+            return "aborted"
+
+    def _handle_unpublished(self, tc: str, codes: list[str], regions: list[str], errors: list[str]) -> None:
+        """대표 지역 확인을 통과한 뒤에도 '미발표' 응답이 온 지역 처리.
+
+        - 최신 시간대: 지역별 발표 지연일 수 있음 → 정보 로그만
+        - 과거 시간대 / 확정일 감시(COLLECT_FULL_DAY): 이미 발표된 값이 사라진 것 → 이상 징후로 오류 처리
+        """
+        sample = ", ".join(regions[:5]) + (f" 외 {len(regions) - 5}곳" if len(regions) > 5 else "")
+        if tc == codes[-1] and not settings.collect_full_day:
+            self.logger.info(f"tc={tc} 일부 지역 아직 미발표 {len(regions)}곳: {sample}")
+        else:
+            msg = f"tc={tc} 발표된 시간대인데 데이터 없음 {len(regions)}곳: {sample}"
+            self.logger.error(msg)
+            errors.append(msg)
 
     def _notify_cycle(
         self, latest_suffix: str, folder_name: str, latest_rows: int, errors: list[str]

@@ -9,7 +9,8 @@ requests 기반 독립 수집기 — 특정 timeCode(예: 18시 최종)를 전 �
 """
 from __future__ import annotations
 
-import sys, time, csv as csvmod
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -65,9 +66,11 @@ def is_published(regions, tc) -> bool:
     html = post(str(s["cityCode"]), str(s["townCode"]), tc)
     soup = BeautifulSoup(html, "html.parser")
     t = soup.find("table", id="table01")
-    if not t or not t.find("tbody"): return False
+    if not t or not t.find("tbody"):
+        return False
     first = t.find("tbody").find_all("tr")
-    if not first: return False
+    if not first:
+        return False
     tds = [td.get_text(strip=True).replace(",","") for td in first[0].find_all("td")]
     nums = [int(x) for x in tds if x.isdigit()]
     return any(n > 0 for n in nums)
@@ -80,8 +83,10 @@ def collect(regions, tc):
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futs = {ex.submit(one, r): r for r in regions}
         for f in as_completed(futs):
-            try: rows.extend(f.result())
-            except Exception: pass
+            try:
+                rows.extend(f.result())
+            except Exception:
+                pass
     return rows
 
 def main():
